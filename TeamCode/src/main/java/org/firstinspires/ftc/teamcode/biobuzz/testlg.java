@@ -22,6 +22,7 @@ import org.firstinspires.ftc.robotcore.external.navigation.Pose3D;       // LIME
 import java.util.List;
 
 /*
+ * TEST VERSION - same as BasicTeleop 12-6-11-23, PLUS a right-bumper test shot. NOT for matches.
  * BasicTeleop 12-3-500: BasicTeleop 11-25-3-02 + Limelight + TWO Axon turrets (pollen + nectar)
  * ONE Limelight pipeline, all 16 tags.
  *
@@ -31,19 +32,26 @@ import java.util.List;
  *   Left bumper ....... slow (1/3)
  *   Right bumper ...... extra slow (1/6)
  *   Back .............. reset Pinpoint (robot must be still)
+ *   Dpad down ......... flower arms swing DOWN 90 degrees
+ *   Dpad up ........... flower arms go back UP
  *
  * GAMEPAD 2 (operator)
- *   Left bumper ....... open LAUNCH GATE (quarter turn), only when pollen turret is READY
- *   Right bumper ...... open LAUNCH GATE anyway (override)
- *   Dpad down / up .... manual flywheel speeds (low / high)
- *   Square ............ back to AUTO flywheel speeds (from Limelight distance)
- *   Dpad left / right . choose hive side to aim at
+ *   Left bumper ....... SHOOT. TAP once = one shot. The gate opens as soon as the robot
+ *                       is READY (turret on target + flywheel at the right speed).
+ *   Right bumper ...... TEST SHOT. TAP once = gate opens right away, NO aiming checks.
+ *                       (For testing without the turret/Limelight. Don't rely on it in matches.)
  *   Cross / Triangle .. intake + indexer (indexer copies intake)
  *
- * BOTH TURRETS MUST BE CENTERED WHEN YOU PRESS INIT (that becomes 0 degrees).
+ * The code does ALL the aiming: it picks the hive side it can see best, turns the
+ * turrets, and sets the flywheel speed from the distance. Drivers can't change the speed.
+ * (Programmers: set TUNING_MODE = true to fill in the speed table, then set it back to false.)
+ *
+ * TURRETS: wherever each turret sits when you press PLAY becomes its 0 degrees.
+ * Each turret can turn 250 degrees either way from there. If the target is past 250,
+ * the turret swings all the way around the other way to reach the same direction.
  */
-@TeleOp(name = "BasicTeleop 12-3-500 (Limelight 2 Turrets)", group = "BioBuzz")
-public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file name exactly
+@TeleOp(name = "BasicTeleop 12-6-11-23 TEST (right bumper test shot)", group = "Test")
+public class testlg extends LinearOpMode {   // must match the file name exactly
 
     // ======================= HARDWARE NAMES (must match robot config) =======================
     // Flywheel MOTORS (shoot the game pieces)
@@ -58,10 +66,14 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
     static final String NECTAR_TURRET_ENC = "nectar_turret_encoder"; // Control Hub analog port 2
     // Launch gate - goBILDA dual mode servo in SERVO (position) mode
     static final String LAUNCH_GATE       = "launch_gate";           // Control servo 2
+    // Flower arms - goBILDA dual mode servos in SERVO (position) mode
+    static final String FLOWER_ARM_0      = "flower_arm_0";          // Control servo 0
+    static final String FLOWER_ARM_1      = "flower_arm_1";          // Control servo 1
 
     // ======================= TUNE THESE =======================
     // Turrets
-    static final double TURRET_LIMIT_DEG     = 300;    // max turn EACH way from center
+    static final double TURRET_LIMIT_DEG     = 250;    // max turn EACH way from the START position.
+    // Past this, the turret swings around the other way.
     static final double SERVO_TO_TURRET      = 1.0;    // servo turns per 1 turret turn (gear ratio)
     static final double TURRET_KP            = 0.02;   // servo power per degree of error
     static final double TURRET_MAX_POWER     = 0.8;
@@ -77,10 +89,21 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
     static final int CAMERA_MOUNT = CAM_ON_CHASSIS;
 
     // Launch gate (servo position 0.0 - 1.0). goBILDA dual mode servo ~300 deg range,
-    // so a quarter turn (90 deg) is about 0.30. TUNE on the robot.
-    static final double GATE_CLOSED          = 0.00;
-    static final double GATE_OPEN            = 0.30;
+    // so every 0.1 is about 30 degrees. TUNE on the robot.
+    //   GATE_CLOSED = where the gate sits when it's blocking (gate "up")
+    //   GATE_OPEN   = where it moves to let a ball through (gate "down")
+    //   EXAMPLE ONLY - DO NOT USE THESE NUMBERS:  closed (up) = 0.34,  open (down) = 0.64
+    //   Keep both between 0.0 and 1.0, and not right at 0.0 or 1.0 (the servo can jam there).
+    static final double GATE_CLOSED          = 0.0;   // gate UP   (blocking)
+    static final double GATE_OPEN            = 0.150;   // gate DOWN (lets a ball through)
     static final double GATE_OPEN_MS         = 500;    // how long the gate stays open per shot
+
+    // Flower arms (servo position 0.0 - 1.0). goBILDA dual mode servo ~300 deg range,
+    // so 90 degrees is about 0.30. TUNE on the robot.
+    static final double ARM_UP               = 0.0;
+    static final double ARM_DOWN             = 0.44;
+    static final boolean ARM_1_MIRRORED      = true;   // true if the two arms face each other
+    // (one has to turn the opposite way)
 
     // Flywheels (ticks/sec)
     static final double FLYWHEEL_MAX_TPS     = 2400;   // measure: full power, read getVelocity()
@@ -90,9 +113,19 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
     static final double NECTAR_MANUAL_LOW    = 1600, NECTAR_MANUAL_HIGH = 1880;   // TUNE for nectar
 
     // Distance (inches) -> flywheel speed. SEPARATE tables - pollen and nectar fly differently.
+
+    //todo chage powers based on testing
     static final double[] DIST_IN      = {  24,   36,   48,   60,   72,   96 };
     static final double[] POLLEN_SPEED = { 1500, 1600, 1700, 1800, 1880, 2050 };   // TUNE ON FIELD
     static final double[] NECTAR_SPEED = { 1500, 1600, 1700, 1800, 1880, 2050 };   // TUNE ON FIELD
+
+    // PROGRAMMERS ONLY. true = gamepad 2 triggers change flywheel speed by 25 (to fill in the
+    // speed table). MUST be false for matches.
+    static final boolean TUNING_MODE         = false;
+
+    // Which hive sides the code is allowed to aim at (set to your alliance's cells once the
+    // real tag IDs are in SIDE_IDS). The code picks the allowed side it sees best.
+    static final boolean[] SIDE_ALLOWED      = {true, true, true, true};
 
     // Behaviour
     static final double LOST_TIMEOUT_SEC     = 0.4;
@@ -101,14 +134,14 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
     static final double ODO_MAX_TAG_DIST_IN  = 100;
     static final int    PIPELINE             = 0;
 
-    // CHANGE to match the game manual's tag IDs
+    // Real BIOBUZZ tag IDs (game manual Figure 9-17)
     static final int[][] SIDE_IDS = {
-            { 1,  2,  3,  4},
-            { 5,  6,  7,  8},
-            { 9, 10, 11, 12},
-            {13, 14, 15, 16}
+            {30, 31, 32, 33},   // Red far (scoring)
+            {34, 35, 36, 37},   // Red audience
+            {38, 39, 40, 41},   // Blue audience
+            {42, 43, 44, 45}    // Blue far (scoring)
     };
-    static final String[] SIDE_NAMES = {"Side A", "Side B", "Side C", "Side D"};
+    static final String[] SIDE_NAMES = {"Red far", "Red audience", "Blue audience", "Blue far"};
     // ==========================================================
 
     static final double M_TO_IN = 39.3701;
@@ -121,6 +154,7 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
     private DcMotorEx pollenFlywheel;           // was top_fly_wheelleft
 
     private Servo launchGate;                   // was launch_servo_0 / launch_servo_1
+    private Servo flowerArm0, flowerArm1;       // flower arms
     private GoBildaPinpointDriver pinpoint;
     private DcMotor intake_motor;
 
@@ -136,9 +170,18 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
         ElapsedTime sinceLastSeen = new ElapsedTime();
         boolean isLaunching = false;
         boolean manualFlywheel = false;
-        boolean manualHigh = false;
-        int targetSide = 0;
-        boolean lastLeft = false, lastRight = false, wasReady = false;
+        double pollenManual = POLLEN_MANUAL_LOW;   // adjustable with the triggers
+        double nectarManual = NECTAR_MANUAL_LOW;
+        boolean lastLT = false, lastRT = false;
+        double lastDistIn = 0;                     // last distance to the target (for tuning)
+        int targetSide = 0;                        // start on the first side we're allowed to aim at
+        while (!SIDE_ALLOWED[targetSide]) targetSide++;
+        boolean wasReady = false;
+        boolean lastLB = false, lastRB = false;    // for detecting a TAP (press, not hold)
+        boolean shotQueued = false;                // a tapped shot waiting for READY
+        // last auto speeds we asked for - used to HOLD speed when a tag blinks out
+        double lastPollenAuto = FLYWHEEL_MAX_TPS * IDLE_PERCENT;
+        double lastNectarAuto = FLYWHEEL_MAX_TPS * IDLE_PERCENT;
 
         for (LynxModule hub : hardwareMap.getAll(LynxModule.class)) {
             hub.setBulkCachingMode(LynxModule.BulkCachingMode.AUTO);
@@ -151,6 +194,8 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
         pollenFlywheel = hardwareMap.get(DcMotorEx.class, POLLEN_FLYWHEEL);
 
         launchGate = hardwareMap.get(Servo.class, LAUNCH_GATE);
+        flowerArm0 = hardwareMap.get(Servo.class, FLOWER_ARM_0);
+        flowerArm1 = hardwareMap.get(Servo.class, FLOWER_ARM_1);
         intake_motor = hardwareMap.get(DcMotor.class, "intake_motor");
 
         // ---------- NEW HARDWARE ----------
@@ -188,6 +233,10 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
 
         launchGate.setPosition(GATE_CLOSED);    // gate closed at Init
 
+        flowerArm0.setDirection(Servo.Direction.FORWARD);
+        flowerArm1.setDirection(ARM_1_MIRRORED ? Servo.Direction.REVERSE : Servo.Direction.FORWARD);
+
+
         back_left_motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         back_right_motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         front_left_motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
@@ -200,19 +249,25 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
         nectarFlywheel.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         nectarFlywheel.setVelocityPIDFCoefficients(300, 0, 0, 50);   // tune separately if needed
 
-        // Zero both turrets where they sit right now (must be centered)
+        // Zero both turrets where they sit right now
         pollenTurret.zeroHere();
         nectarTurret.zeroHere();
+        setFlowerArms(ARM_UP);                  // arms start UP (inside the 18 in starting size)
+
 
         while (!isStarted() && !isStopRequested()) {
             pollenTurret.update();
             nectarTurret.update();
-            telemetry.addLine("CENTER BOTH TURRETS before Init. Ready - press Play");
+            telemetry.addLine("Turret positions now become 0 when you press Play.");
             telemetry.addData("Pollen turret deg", "%.1f", pollenTurret.getDeg());
             telemetry.addData("Nectar turret deg", "%.1f", nectarTurret.getDeg());
             telemetry.update();
         }
         sinceLastSeen.reset();
+
+        // The STARTING position is the new 0 (in case a turret got bumped during Init)
+        pollenTurret.zeroHere();
+        nectarTurret.zeroHere();
 
         setIntake(-1);   // INTAKE + INDEXER: full power from the start (same as before)
 
@@ -241,12 +296,6 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             back_left_motor.setPower(back_left * speed);
             back_right_motor.setPower(back_right * speed);
 
-            // ---------- CHOOSE HIVE SIDE ----------
-            if (gamepad2.dpad_right && !lastRight) targetSide = (targetSide + 1) % SIDE_IDS.length;
-            if (gamepad2.dpad_left  && !lastLeft)  targetSide = (targetSide + SIDE_IDS.length - 1) % SIDE_IDS.length;
-            lastRight = gamepad2.dpad_right;
-            lastLeft  = gamepad2.dpad_left;
-
             // ---------- LIMELIGHT ----------
             double headingDeg = pinpoint.getHeading(AngleUnit.DEGREES);
             double camTurretDeg = cameraTurretDeg();            // 0 if camera is on the chassis
@@ -255,6 +304,29 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             LLResult result = limelight.getLatestResult();
             List<LLResultTypes.FiducialResult> tags =
                     (result != null && result.isValid()) ? result.getFiducialResults() : null;
+
+            // ---------- CHOOSE HIVE SIDE AUTOMATICALLY ----------
+            // The side with the most visible tags wins; if tied, the closest one.
+            // If no tags are seen, keep the last side.
+            if (tags != null && !tags.isEmpty()) {
+                int bestSide = -1, bestCount = 0;
+                double bestSideDist = Double.MAX_VALUE;
+                for (int side = 0; side < SIDE_IDS.length; side++) {
+                    if (!SIDE_ALLOWED[side]) continue;
+                    int count = 0;
+                    double closest = Double.MAX_VALUE;
+                    for (LLResultTypes.FiducialResult tag : tags) {
+                        if (!isOnSide(tag.getFiducialId(), side)) continue;
+                        Pose3D tp = tag.getTargetPoseCameraSpace();
+                        count++;
+                        closest = Math.min(closest, Math.hypot(tp.getPosition().x, tp.getPosition().z));
+                    }
+                    if (count > bestCount || (count == bestCount && count > 0 && closest < bestSideDist)) {
+                        bestSide = side; bestCount = count; bestSideDist = closest;
+                    }
+                }
+                if (bestSide >= 0) targetSide = bestSide;
+            }
 
             LLResultTypes.FiducialResult bestTag = null;
             double bestDistIn = Double.MAX_VALUE;
@@ -294,13 +366,14 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
                     aimDistIn = bestDistIn;
                     mode = "TRACKING single tag " + bestTag.getFiducialId();
                 }
+                lastDistIn = aimDistIn;
                 targetBearing = camTurretDeg + tx * AIM_SIGN;
                 pollenAuto = speedForDistance(aimDistIn, POLLEN_SPEED);
                 nectarAuto = speedForDistance(aimDistIn, NECTAR_SPEED);
             } else if (sinceLastSeen.seconds() < LOST_TIMEOUT_SEC) {
                 targetBearing = Double.NaN;                     // brief blip: hold still
-                pollenAuto = pollenFlywheel.getVelocity();
-                nectarAuto = nectarFlywheel.getVelocity();
+                pollenAuto = lastPollenAuto;            // keep the last speed we asked for
+                nectarAuto = lastNectarAuto;            // (NOT the measured speed - that drifts down)
                 mode = "HOLD (lost briefly)";
             } else {
                 targetBearing = 0;                              // give up: back to center
@@ -315,12 +388,24 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             double nectarErr = nectarTurret.driveTo(nectarTarget);
 
             // ---------- FLYWHEELS ----------
-            if (gamepad2.dpad_down) { manualFlywheel = true; manualHigh = false; }
-            if (gamepad2.dpad_up)   { manualFlywheel = true; manualHigh = true; }
-            if (gamepad2.square)    { manualFlywheel = false; }
+            // Speed is always automatic, except in TUNING_MODE (programmers only)
+            if (TUNING_MODE) {
+                boolean lt = gamepad2.left_trigger > 0.5, rt = gamepad2.right_trigger > 0.5;
+                if (rt && !lastRT) { manualFlywheel = true; pollenManual += 25; nectarManual += 25; }
+                if (lt && !lastLT) { manualFlywheel = true; pollenManual -= 25; nectarManual -= 25; }
+                if (gamepad2.square) manualFlywheel = false;
+                lastLT = lt; lastRT = rt;
+            } else {
+                manualFlywheel = false;
+            }
+            pollenManual = Range.clip(pollenManual, 0, FLYWHEEL_MAX_TPS);
+            nectarManual = Range.clip(nectarManual, 0, FLYWHEEL_MAX_TPS);
 
-            double pollenSpeed = manualFlywheel ? (manualHigh ? POLLEN_MANUAL_HIGH : POLLEN_MANUAL_LOW) : pollenAuto;
-            double nectarSpeed = manualFlywheel ? (manualHigh ? NECTAR_MANUAL_HIGH : NECTAR_MANUAL_LOW) : nectarAuto;
+            lastPollenAuto = pollenAuto;
+            lastNectarAuto = nectarAuto;
+
+            double pollenSpeed = manualFlywheel ? pollenManual : pollenAuto;
+            double nectarSpeed = manualFlywheel ? nectarManual : nectarAuto;
             pollenFlywheel.setVelocity(pollenSpeed);
             nectarFlywheel.setVelocity(nectarSpeed);
 
@@ -332,12 +417,21 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             if (pollenReady && !wasReady) gamepad2.rumble(200);
             wasReady = pollenReady;
 
-            // ---------- LAUNCH GATE (open a quarter turn, then close) ----------
-            boolean wantLaunch = (gamepad2.left_bumper && pollenReady) || gamepad2.right_bumper;
-            if (wantLaunch && !isLaunching) {
+            // ---------- LAUNCH GATE (TAP = one shot) ----------
+            boolean lbTap = gamepad2.left_bumper && !lastLB;    // true only on the press
+            boolean rbTap = gamepad2.right_bumper && !lastRB;
+            lastLB = gamepad2.left_bumper;
+            lastRB = gamepad2.right_bumper;
+
+            if (lbTap) shotQueued = true;                       // remember the shot until READY
+
+            boolean normalShot = shotQueued && pollenReady;     // left bumper: waits for READY
+            boolean testShot   = rbTap;                         // right bumper: no checks
+            if ((normalShot || testShot) && !isLaunching) {
                 launchGate.setPosition(GATE_OPEN);
                 launchTimer.reset();
                 isLaunching = true;
+                if (normalShot) shotQueued = false;             // that queued shot is done
             }
             if (isLaunching && launchTimer.milliseconds() > GATE_OPEN_MS) {
                 launchGate.setPosition(GATE_CLOSED);
@@ -347,6 +441,10 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             // ---------- INTAKE + INDEXER ----------
             if (gamepad2.cross)    setIntake(-1);
             if (gamepad2.triangle) setIntake(1);
+
+            // ---------- FLOWER ARMS (gamepad 1 dpad) ----------
+            if (gamepad1.dpad_down) setFlowerArms(ARM_DOWN);
+            if (gamepad1.dpad_up)   setFlowerArms(ARM_UP);
 
             // ---------- PINPOINT RESET ----------
             if (gamepad1.back) pinpoint.resetPosAndIMU();
@@ -374,7 +472,7 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             if (tags != null) {
                 for (LLResultTypes.FiducialResult tag : tags) {
                     double tagBearing = camTurretDeg + tag.getTargetXDegrees() * AIM_SIGN;
-                    double err = tagBearing - pollenTurret.getDeg();
+                    double err = wrap180(tagBearing - pollenTurret.getDeg());
                     if (Math.abs(err) < Math.abs(pointedErr)) { pointedErr = err; pointedTag = tag; }
                 }
             }
@@ -390,16 +488,22 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             }
             telemetry.addData("POLLEN READY", pollenReady ? "YES" : "no");
             telemetry.addData("NECTAR READY", nectarReady ? "YES" : "no");
-            telemetry.addData("Aiming at", SIDE_NAMES[targetSide] + "  (gp2 dpad L/R)");
+            telemetry.addData("Aiming at", SIDE_NAMES[targetSide] + "  (chosen automatically)");
+            if (shotQueued) telemetry.addLine("SHOT QUEUED - fires as soon as READY...");
             telemetry.addData("Mode", mode);
             telemetry.addData("Pollen turret", "%.1f -> %.1f deg%s", pollenTurret.getDeg(),
-                    pollenTarget, pollenTurret.atLimit() ? "  AT LIMIT" : "");
+                    pollenTurret.lastTarget, pollenTurret.atLimit() ? "  AT LIMIT" : "");
             telemetry.addData("Nectar turret", "%.1f -> %.1f deg%s", nectarTurret.getDeg(),
-                    nectarTarget, nectarTurret.atLimit() ? "  AT LIMIT" : "");
+                    nectarTurret.lastTarget, nectarTurret.atLimit() ? "  AT LIMIT" : "");
             telemetry.addData("Pollen flywheel", "%.0f -> %.0f", pollenFlywheel.getVelocity(), pollenSpeed);
             telemetry.addData("Nectar flywheel", "%.0f -> %.0f", nectarFlywheel.getVelocity(), nectarSpeed);
-            telemetry.addData("Flywheel mode", manualFlywheel ? "MANUAL (square = auto)" : "AUTO");
+            telemetry.addData("Flywheel mode", manualFlywheel ? "TUNING (square = auto)" : "AUTO");
+            if (manualFlywheel) {
+                telemetry.addData("TUNE -> write down", "distance %.0f in  =  pollen speed %.0f",
+                        lastDistIn, pollenManual);
+            }
             telemetry.addData("Launch gate", isLaunching ? "OPEN" : "closed");
+            telemetry.addData("Flower arms", flowerArm0.getPosition() == ARM_DOWN ? "DOWN" : "UP");
 
             if (tags != null) {
                 telemetry.addData("Tags seen", tags.size());
@@ -431,6 +535,20 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
     }
 
     // ---------- helpers ----------
+
+    /** Any angle -> the same direction between -180 and +180. */
+    static double wrap180(double deg) {
+        deg = deg % 360.0;
+        if (deg > 180)   deg -= 360;
+        if (deg <= -180) deg += 360;
+        return deg;
+    }
+
+    /** Both flower arms move together. */
+    void setFlowerArms(double position) {
+        flowerArm0.setPosition(position);
+        flowerArm1.setPosition(position);
+    }
 
     /** Indexer always does exactly what the intake does. */
     void setIntake(double power) {
@@ -519,10 +637,29 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
             return Math.abs(getDeg()) >= TURRET_LIMIT_DEG - 1;
         }
 
-        /** Drive toward a target angle (clipped to the limit). Returns the error in degrees. */
+        double lastTarget = 0;   // the angle actually chosen (for telemetry)
+
+        /**
+         * Drive toward a direction. The same direction can be reached as X, X-360 or X+360.
+         * Pick the one inside the +/-250 limit that is closest to where the turret is now.
+         * If the target moves past 250 one way, the only legal choice is on the other side,
+         * so the turret swings all the way around. Returns the error in degrees.
+         */
         double driveTo(double targetDeg) {
-            targetDeg = Range.clip(targetDeg, -TURRET_LIMIT_DEG, TURRET_LIMIT_DEG);
-            double err = targetDeg - getDeg();
+            double now = getDeg();
+            double base = wrap180(targetDeg);
+            double best = Double.NaN;
+            for (int k = -2; k <= 2; k++) {
+                double cand = base + 360.0 * k;
+                if (Math.abs(cand) <= TURRET_LIMIT_DEG
+                        && (Double.isNaN(best) || Math.abs(cand - now) < Math.abs(best - now))) {
+                    best = cand;
+                }
+            }
+            if (Double.isNaN(best)) best = Range.clip(base, -TURRET_LIMIT_DEG, TURRET_LIMIT_DEG);
+            targetDeg = best;
+            lastTarget = targetDeg;
+            double err = targetDeg - now;
             double p = 0;
             if (Math.abs(err) > AIM_TOLERANCE_DEG * 0.5) {
                 p = TURRET_KP * err;
@@ -541,3 +678,4 @@ public class BasicTeleop_123_500 extends LinearOpMode {   // must match the file
         }
     }
 }
+

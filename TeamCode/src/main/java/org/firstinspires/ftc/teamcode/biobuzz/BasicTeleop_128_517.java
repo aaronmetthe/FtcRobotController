@@ -11,6 +11,7 @@ import com.qualcomm.robotcore.hardware.AnalogInput;                       // AXO
 import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.Servo;                            // LAUNCH GATE
 import com.qualcomm.robotcore.util.ElapsedTime;
 import com.qualcomm.robotcore.util.Range;
@@ -35,20 +36,23 @@ import java.util.List;
  *   Dpad up ........... flower arms go back UP
  *
  * GAMEPAD 2 (operator)
- *   Left bumper ....... SHOOT. Hold it: the gate opens as soon as the robot is READY
- *                       (turret on target + flywheel at the right speed).
- *   Cross / Triangle .. intake + indexer (indexer copies intake)
+ *   Left bumper ....... SHOOT. TAP once = one shot. The gate opens as soon as the robot
+ *                       is READY (turret on target + flywheel at the right speed).
+ *   Right bumper ...... TEST SHOT. TAP once = gate opens right away, NO READY checks.
+ *   Dpad up ........... intake + indexer FORWARD (indexer copies intake)
+ *   Dpad down ......... intake + indexer REVERSE
+ *   Dpad left ......... intake + indexer OFF (0 power). They also start OFF.
  *
  * The code does ALL the aiming: it picks the hive side it can see best, turns the
  * turrets, and sets the flywheel speed from the distance. Drivers can't change the speed.
  * (Programmers: set TUNING_MODE = true to fill in the speed table, then set it back to false.)
  *
- * TURRETS: wherever each turret sits when you press PLAY becomes its 0 degrees.
- * Each turret can turn 250 degrees either way from there. If the target is past 250,
- * the turret swings all the way around the other way to reach the same direction.
+ * TURRETS: Axon servos in SERVO (position) mode. 0 degrees = facing forward
+ * (servo position POLLEN_CENTER_POS / NECTAR_CENTER_POS). They don't move during Init;
+ * at Play they go to forward. Each can turn TURRET_LIMIT_DEG either way from forward.
  */
-@TeleOp(name = "BasicTeleop 12-6-11-23 ", group = "BioBuzz")
-public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the file name exactly
+@TeleOp(name = "BasicTeleop 12-8-5-17", group = "BioBuzz")
+public class BasicTeleop_128_517 extends LinearOpMode {   // must match the file name exactly
 
     // ======================= HARDWARE NAMES (must match robot config) =======================
     // Flywheel MOTORS (shoot the game pieces)
@@ -56,8 +60,8 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
     static final String NECTAR_FLYWHEEL   = "nectar_flywheel";       // Expansion motor 3 ("turret nectar")
     static final String INDEXER           = "indexer";               // Expansion motor 1
     // Turret SERVOS (spin the turrets) - the power wire of each Axon
-    static final String POLLEN_TURRET     = "pollen_turret_servo";   // Control servo 3 (Axon, continuous)
-    static final String NECTAR_TURRET     = "nectar_turret_servo";   // Control servo 4 (Axon, continuous)
+    static final String POLLEN_TURRET     = "pollen_turret_servo";   // Control servo 3 (Axon, SERVO/position mode)
+    static final String NECTAR_TURRET     = "nectar_turret_servo";   // Control servo 4 (Axon, SERVO/position mode)
     // Turret ENCODERS - the feedback (4th) wire of the SAME Axons, read on analog ports
     static final String POLLEN_TURRET_ENC = "pollen_turret_encoder"; // Control Hub analog port 1
     static final String NECTAR_TURRET_ENC = "nectar_turret_encoder"; // Control Hub analog port 2
@@ -69,9 +73,18 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
 
     // ======================= TUNE THESE =======================
     // Turrets
-    static final double TURRET_LIMIT_DEG     = 250;    // max turn EACH way from the START position.
+    static final double TURRET_LIMIT_DEG     = 85;    // max turn EACH way from the START position.
     // Past this, the turret swings around the other way.
+    //todo play with 1.0 under this
     static final double SERVO_TO_TURRET      = 1.0;    // servo turns per 1 turret turn (gear ratio)
+    // Axon in SERVO (position) mode: servo position 0.0 - 1.0 covers SERVO_RANGE_DEG degrees.
+    // TUNE: set the servo to 0.0 and then 1.0 and measure how many degrees it turned.
+    static final double SERVO_RANGE_DEG      = 320;
+    static final double POLLEN_CENTER_POS    = 0.5;    // servo position where the pollen turret faces FORWARD
+    static final double NECTAR_CENTER_POS    = 0.5;    // servo position where the nectar turret faces FORWARD
+    static final int    POLLEN_SERVO_DIR     = 1;      // flip to -1 if the pollen turret turns AWAY from the tag
+    static final int    NECTAR_SERVO_DIR     = 1;
+    static final double TURRET_SETTLE_MS     = 300;    // wait after a big turret move before saying "on target"
     static final double TURRET_KP            = 0.02;   // servo power per degree of error
     static final double TURRET_MAX_POWER     = 0.8;
     static final double TURRET_MIN_POWER     = 0.05;   // overcomes friction near target
@@ -86,15 +99,19 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
     static final int CAMERA_MOUNT = CAM_ON_CHASSIS;
 
     // Launch gate (servo position 0.0 - 1.0). goBILDA dual mode servo ~300 deg range,
-    // so a quarter turn (90 deg) is about 0.30. TUNE on the robot.
-    static final double GATE_CLOSED          = 0.00;
-    static final double GATE_OPEN            = 0.30;
-    static final double GATE_OPEN_MS         = 500;    // how long the gate stays open per shot
+    // so every 0.1 is about 30 degrees. TUNE on the robot.
+    //   GATE_CLOSED = where the gate sits when it's blocking (gate "up")
+    //   GATE_OPEN   = where it moves to let a ball through (gate "down")
+    //   EXAMPLE ONLY - DO NOT USE THESE NUMBERS:  closed (up) = 0.34,  open (down) = 0.64
+    //   Keep both between 0.0 and 1.0, and not right at 0.0 or 1.0 (the servo can jam there).
+    static final double GATE_CLOSED          = 0.00;   // gate UP   (blocking)
+    static final double GATE_OPEN            = 0.2;  // gate DOWN (lets a ball through) - tested on robot
+    static final double GATE_OPEN_MS         = 30000;    // how long the gate stays open per shot
 
     // Flower arms (servo position 0.0 - 1.0). goBILDA dual mode servo ~300 deg range,
     // so 90 degrees is about 0.30. TUNE on the robot.
-    static final double ARM_UP               = 0.00;
-    static final double ARM_DOWN             = 0.10;
+    static final double ARM_UP               = 0.0;
+    static final double ARM_DOWN             = 0.44;
     static final boolean ARM_1_MIRRORED      = true;   // true if the two arms face each other
     // (one has to turn the opposite way)
 
@@ -106,9 +123,15 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
     static final double NECTAR_MANUAL_LOW    = 1600, NECTAR_MANUAL_HIGH = 1880;   // TUNE for nectar
 
     // Distance (inches) -> flywheel speed. SEPARATE tables - pollen and nectar fly differently.
-    static final double[] DIST_IN      = {  24,   36,   48,   60,   72,   96 };
-    static final double[] POLLEN_SPEED = { 1500, 1600, 1700, 1800, 1880, 2050 };   // TUNE ON FIELD
-    static final double[] NECTAR_SPEED = { 1500, 1600, 1700, 1800, 1880, 2050 };   // TUNE ON FIELD
+
+    //todo chage powers based on testing
+    static final double[] DIST_IN      = {  24,   36,   48,   56,   60,   72,   96 };
+    static final double[] POLLEN_SPEED = { .4, .5, .6, .7, .8, .9, 1 };   // TUNE ON FIELD
+    static final double[] NECTAR_SPEED = { 1500, 1600, 1700, 1767, 1800, 1880, 2050 };   // TUNE ON FIELD
+
+    // Intake + indexer "forward" power (the direction that was -1 when your old code
+    // started the intake). If dpad up runs it the WRONG way, change this to 1.0.
+    static final double INTAKE_FORWARD       = -1.0;
 
     // PROGRAMMERS ONLY. true = gamepad 2 triggers change flywheel speed by 25 (to fill in the
     // speed table). MUST be false for matches.
@@ -125,14 +148,14 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
     static final double ODO_MAX_TAG_DIST_IN  = 100;
     static final int    PIPELINE             = 0;
 
-    // CHANGE to match the game manual's tag IDs
+    // Real BIOBUZZ tag IDs (game manual Figure 9-17)
     static final int[][] SIDE_IDS = {
-            { 1,  2,  3,  4},
-            { 5,  6,  7,  8},
-            { 9, 10, 11, 12},
-            {13, 14, 15, 16}
+            {30, 31, 32, 33},   // Red far (scoring)
+            {34, 35, 36, 37},   // Red audience
+            {38, 39, 40, 41},   // Blue audience
+            {42, 43, 44, 45}    // Blue far (scoring)
     };
-    static final String[] SIDE_NAMES = {"Side A", "Side B", "Side C", "Side D"};
+    static final String[] SIDE_NAMES = {"Red far", "Red audience", "Blue audience", "Blue far"};
     // ==========================================================
 
     static final double M_TO_IN = 39.3701;
@@ -165,8 +188,11 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
         double nectarManual = NECTAR_MANUAL_LOW;
         boolean lastLT = false, lastRT = false;
         double lastDistIn = 0;                     // last distance to the target (for tuning)
-        int targetSide = 0;
+        int targetSide = 0;                        // start on the first side we're allowed to aim at
+        while (!SIDE_ALLOWED[targetSide]) targetSide++;
         boolean wasReady = false;
+        boolean lastLB = false, lastRB = false;    // for detecting a TAP (press, not hold)
+        boolean shotQueued = false;                // a tapped shot waiting for READY
         // last auto speeds we asked for - used to HOLD speed when a tag blinks out
         double lastPollenAuto = FLYWHEEL_MAX_TPS * IDLE_PERCENT;
         double lastNectarAuto = FLYWHEEL_MAX_TPS * IDLE_PERCENT;
@@ -190,11 +216,13 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
         nectarFlywheel = hardwareMap.get(DcMotorEx.class, NECTAR_FLYWHEEL);
         indexer_motor  = hardwareMap.get(DcMotor.class, INDEXER);
         pollenTurret = new AxonTurret(
-                hardwareMap.get(CRServo.class, POLLEN_TURRET),
-                hardwareMap.get(AnalogInput.class, POLLEN_TURRET_ENC), POLLEN_ENC_DIRECTION);
+                hardwareMap.get(Servo.class, POLLEN_TURRET),
+                hardwareMap.get(AnalogInput.class, POLLEN_TURRET_ENC), POLLEN_ENC_DIRECTION,
+                POLLEN_CENTER_POS, POLLEN_SERVO_DIR);
         nectarTurret = new AxonTurret(
-                hardwareMap.get(CRServo.class, NECTAR_TURRET),
-                hardwareMap.get(AnalogInput.class, NECTAR_TURRET_ENC), NECTAR_ENC_DIRECTION);
+                hardwareMap.get(Servo.class, NECTAR_TURRET),
+                hardwareMap.get(AnalogInput.class, NECTAR_TURRET_ENC), NECTAR_ENC_DIRECTION,
+                NECTAR_CENTER_POS, NECTAR_SERVO_DIR);
 
         // ---------- PINPOINT SETUP ----------
         pinpoint = hardwareMap.get(GoBildaPinpointDriver.class, "pinpoint");
@@ -217,7 +245,7 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
         pollenFlywheel.setDirection(DcMotor.Direction.FORWARD);
         nectarFlywheel.setDirection(DcMotor.Direction.FORWARD);
         intake_motor.setDirection(DcMotor.Direction.FORWARD);
-        indexer_motor.setDirection(DcMotor.Direction.FORWARD);   // flip if indexer runs backwards
+        indexer_motor.setDirection(DcMotor.Direction.REVERSE);   // flip if indexer runs backwards
 
         launchGate.setPosition(GATE_CLOSED);    // gate closed at Init
 
@@ -232,21 +260,23 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
         intake_motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         indexer_motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
 
-        pollenFlywheel.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-        pollenFlywheel.setVelocityPIDFCoefficients(30, 0, 0, 12);
+        pollenFlywheel.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        //pollenFlywheel.setVelocityPIDFCoefficients(30, 0, 0, 12);
         nectarFlywheel.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         nectarFlywheel.setVelocityPIDFCoefficients(300, 0, 0, 50);   // tune separately if needed
 
         // Zero both turrets where they sit right now
         pollenTurret.zeroHere();
         nectarTurret.zeroHere();
+        setFlowerArms(ARM_UP);                  // arms start UP (inside the 18 in starting size)
+
 
         while (!isStarted() && !isStopRequested()) {
             pollenTurret.update();
             nectarTurret.update();
-            telemetry.addLine("Turret positions now become 0 when you press Play.");
-            telemetry.addData("Pollen turret deg", "%.1f", pollenTurret.getDeg());
-            telemetry.addData("Nectar turret deg", "%.1f", nectarTurret.getDeg());
+            telemetry.addLine("Turrets will move to FORWARD (center position) when you press Play.");
+            telemetry.addData("Pollen encoder deg (info)", "%.1f", pollenTurret.getEncoderDeg());
+            telemetry.addData("Nectar encoder deg (info)", "%.1f", nectarTurret.getEncoderDeg());
             telemetry.update();
         }
         sinceLastSeen.reset();
@@ -255,7 +285,7 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
         pollenTurret.zeroHere();
         nectarTurret.zeroHere();
 
-        setIntake(-1);   // INTAKE + INDEXER: full power from the start (same as before)
+        setIntake(0);    // INTAKE + INDEXER start OFF (0 power)
 
         while (opModeIsActive()) {
             pinpoint.update();
@@ -363,13 +393,13 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
                 mode = "HOLD (lost briefly)";
             } else {
                 targetBearing = 0;                              // give up: back to center
-                pollenAuto = FLYWHEEL_MAX_TPS * IDLE_PERCENT;
+                pollenAuto = 0; //FLYWHEEL_MAX_TPS * IDLE_PERCENT;
                 nectarAuto = FLYWHEEL_MAX_TPS * IDLE_PERCENT;
                 mode = "NO TARGET -> center, 50%";
             }
 
-            double pollenTarget = Double.isNaN(targetBearing) ? pollenTurret.getDeg() : targetBearing;
-            double nectarTarget = Double.isNaN(targetBearing) ? nectarTurret.getDeg() : targetBearing;
+            double pollenTarget = Double.isNaN(targetBearing) ? 0 : targetBearing;
+            double nectarTarget = Double.isNaN(targetBearing) ? 0 : targetBearing;
             double pollenErr = pollenTurret.driveTo(pollenTarget);
             double nectarErr = nectarTurret.driveTo(nectarTarget);
 
@@ -392,7 +422,7 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
 
             double pollenSpeed = manualFlywheel ? pollenManual : pollenAuto;
             double nectarSpeed = manualFlywheel ? nectarManual : nectarAuto;
-            pollenFlywheel.setVelocity(pollenSpeed);
+            pollenFlywheel.setPower(pollenSpeed);
             nectarFlywheel.setVelocity(nectarSpeed);
 
             // ---------- READY? ----------
@@ -403,12 +433,21 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
             if (pollenReady && !wasReady) gamepad2.rumble(200);
             wasReady = pollenReady;
 
-            // ---------- LAUNCH GATE (open a quarter turn, then close) ----------
-            boolean wantLaunch = gamepad2.left_bumper && pollenReady;   // hold to shoot when READY
-            if (wantLaunch && !isLaunching) {
+            // ---------- LAUNCH GATE (TAP = one shot) ----------
+            boolean lbTap = gamepad2.left_bumper && !lastLB;    // true only on the press
+            boolean rbTap = gamepad2.right_bumper && !lastRB;
+            lastLB = gamepad2.left_bumper;
+            lastRB = gamepad2.right_bumper;
+
+            if (lbTap) shotQueued = true;                       // remember the shot until READY
+
+            boolean normalShot = shotQueued && pollenReady;     // left bumper: waits for READY
+            boolean testShot   = rbTap;                         // right bumper: no checks
+            if ((normalShot || testShot) && !isLaunching) {
                 launchGate.setPosition(GATE_OPEN);
                 launchTimer.reset();
                 isLaunching = true;
+                if (normalShot) shotQueued = false;             // that queued shot is done
             }
             if (isLaunching && launchTimer.milliseconds() > GATE_OPEN_MS) {
                 launchGate.setPosition(GATE_CLOSED);
@@ -416,8 +455,9 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
             }
 
             // ---------- INTAKE + INDEXER ----------
-            if (gamepad2.cross)    setIntake(-1);
-            if (gamepad2.triangle) setIntake(1);
+            if (gamepad2.dpad_up)   setIntake(INTAKE_FORWARD);    // forward
+            if (gamepad2.dpad_down) setIntake(-INTAKE_FORWARD);   // reverse
+            if (gamepad2.dpad_left) setIntake(0);                 // stop intake + indexer
 
             // ---------- FLOWER ARMS (gamepad 1 dpad) ----------
             if (gamepad1.dpad_down) setFlowerArms(ARM_DOWN);
@@ -466,14 +506,14 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
             telemetry.addData("POLLEN READY", pollenReady ? "YES" : "no");
             telemetry.addData("NECTAR READY", nectarReady ? "YES" : "no");
             telemetry.addData("Aiming at", SIDE_NAMES[targetSide] + "  (chosen automatically)");
-            if (gamepad2.left_bumper && !pollenReady) telemetry.addLine("SHOOT held - waiting for READY...");
+            if (shotQueued) telemetry.addLine("SHOT QUEUED - fires as soon as READY...");
             telemetry.addData("Mode", mode);
-            telemetry.addData("Pollen turret", "%.1f -> %.1f deg%s", pollenTurret.getDeg(),
-                    pollenTurret.lastTarget, pollenTurret.atLimit() ? "  AT LIMIT" : "");
-            telemetry.addData("Nectar turret", "%.1f -> %.1f deg%s", nectarTurret.getDeg(),
-                    nectarTurret.lastTarget, nectarTurret.atLimit() ? "  AT LIMIT" : "");
-            telemetry.addData("Pollen flywheel", "%.0f -> %.0f", pollenFlywheel.getVelocity(), pollenSpeed);
-            telemetry.addData("Nectar flywheel", "%.0f -> %.0f", nectarFlywheel.getVelocity(), nectarSpeed);
+            telemetry.addData("Pollen turret", "%.1f deg  (servo pos %.2f)%s", pollenTurret.getDeg(),
+                    pollenTurret.servo.getPosition(), pollenTurret.atLimit() ? "  AT LIMIT" : "");
+            telemetry.addData("Nectar turret", "%.1f deg  (servo pos %.2f)%s", nectarTurret.getDeg(),
+                    nectarTurret.servo.getPosition(), nectarTurret.atLimit() ? "  AT LIMIT" : "");
+            telemetry.addData("Pollen flywheel", "%.1f -> %.1f", pollenFlywheel.getVelocity(), pollenSpeed);
+            telemetry.addData("Nectar flywheel", "%.1f -> %.1f", nectarFlywheel.getVelocity(), nectarSpeed);
             telemetry.addData("Flywheel mode", manualFlywheel ? "TUNING (square = auto)" : "AUTO");
             if (manualFlywheel) {
                 telemetry.addData("TUNE -> write down", "distance %.0f in  =  pollen speed %.0f",
@@ -543,8 +583,7 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
         if (distIn <= DIST_IN[0]) return table[0];
         for (int i = 1; i < DIST_IN.length; i++) {
             if (distIn <= DIST_IN[i]) {
-                double t = (distIn - DIST_IN[i - 1]) / (DIST_IN[i] - DIST_IN[i - 1]);
-                return table[i - 1] + t * (table[i] - table[i - 1]);
+                return table[i];
             }
         }
         return table[table.length - 1];
@@ -570,88 +609,86 @@ public class BasicTeleop_126_1123 extends LinearOpMode {   // must match the fil
     }
 
     /**
-     * One Axon continuous servo turret with its analog encoder (4th wire).
-     * The encoder only reads 0-360 for ONE servo turn, so we count wrap-arounds
-     * to track multiple turns. update() must be called every loop.
+     * One Axon turret in SERVO (position) mode.
+     * We tell the servo which ANGLE to go to; the servo holds that angle by itself.
+     * angle (degrees, 0 = forward)  ->  servo position (0.0 - 1.0)
+     * The analog encoder (4th wire) is only shown on telemetry - aiming does not need it.
      */
     static class AxonTurret {
-        final CRServo servo;
+        final Servo servo;
         final AnalogInput enc;
         final int encDir;
-        double lastRaw;          // last encoder reading, 0-360
-        double servoDeg;         // total servo degrees since zero (can go past 360)
+        final double centerPos;  // servo position for 0 degrees (forward)
+        final int servoDir;      // +1 or -1
+        double lastRaw;          // last encoder reading, 0-360 (info only)
+        double encDeg;           // encoder degrees since zero (info only)
+        double cmdDeg = 0;       // angle we last told the servo to go to
+        double lastTarget = 0;   // same as cmdDeg (kept for telemetry)
+        final ElapsedTime sinceMove = new ElapsedTime();
 
-        AxonTurret(CRServo servo, AnalogInput enc, int encDir) {
+        AxonTurret(Servo servo, AnalogInput enc, int encDir, double centerPos, int servoDir) {
             this.servo = servo;
             this.enc = enc;
             this.encDir = encDir;
+            this.centerPos = centerPos;
+            this.servoDir = servoDir;
         }
 
         double readRaw() {
             return enc.getVoltage() / enc.getMaxVoltage() * 360.0;
         }
 
+        /** Resets the encoder count (info only). The servo keeps its own position. */
         void zeroHere() {
             lastRaw = readRaw();
-            servoDeg = 0;
+            encDeg = 0;
         }
 
+        /** Encoder tracking for telemetry only. */
         void update() {
             double raw = readRaw();
             double delta = raw - lastRaw;
-            if (delta > 180)  delta -= 360;    // wrapped 360 -> 0
-            if (delta < -180) delta += 360;    // wrapped 0 -> 360
-            servoDeg += delta * encDir;
+            if (delta > 180)  delta -= 360;
+            if (delta < -180) delta += 360;
+            encDeg += delta * encDir;
             lastRaw = raw;
         }
 
-        /** Turret angle in degrees, 0 = center. */
+        /** Turret angle in degrees (0 = forward): where we told the servo to go. */
         double getDeg() {
-            return servoDeg / SERVO_TO_TURRET;
+            return cmdDeg;
+        }
+
+        /** Encoder angle (info only, may be wrong if the 4th wire isn't connected). */
+        double getEncoderDeg() {
+            return encDeg / SERVO_TO_TURRET;
         }
 
         boolean atLimit() {
-            return Math.abs(getDeg()) >= TURRET_LIMIT_DEG - 1;
+            return Math.abs(cmdDeg) >= TURRET_LIMIT_DEG - 1;
         }
 
-        double lastTarget = 0;   // the angle actually chosen (for telemetry)
+        /** Angle (degrees) -> servo position (0.0 - 1.0). */
+        double degToPos(double deg) {
+            return Range.clip(centerPos + servoDir * deg * SERVO_TO_TURRET / SERVO_RANGE_DEG, 0.0, 1.0);
+        }
 
         /**
-         * Drive toward a direction. The same direction can be reached as X, X-360 or X+360.
-         * Pick the one inside the +/-250 limit that is closest to where the turret is now.
-         * If the target moves past 250 one way, the only legal choice is on the other side,
-         * so the turret swings all the way around. Returns the error in degrees.
+         * Point the turret at an angle (0 = forward). The angle is limited to
+         * +/- TURRET_LIMIT_DEG. Returns 0 when the turret has had time to get there,
+         * or a big number while it is still moving (so READY waits).
          */
         double driveTo(double targetDeg) {
-            double now = getDeg();
-            double base = wrap180(targetDeg);
-            double best = Double.NaN;
-            for (int k = -2; k <= 2; k++) {
-                double cand = base + 360.0 * k;
-                if (Math.abs(cand) <= TURRET_LIMIT_DEG
-                        && (Double.isNaN(best) || Math.abs(cand - now) < Math.abs(best - now))) {
-                    best = cand;
-                }
-            }
-            if (Double.isNaN(best)) best = Range.clip(base, -TURRET_LIMIT_DEG, TURRET_LIMIT_DEG);
-            targetDeg = best;
-            lastTarget = targetDeg;
-            double err = targetDeg - now;
-            double p = 0;
-            if (Math.abs(err) > AIM_TOLERANCE_DEG * 0.5) {
-                p = TURRET_KP * err;
-                if (Math.abs(p) < TURRET_MIN_POWER) p = Math.signum(p) * TURRET_MIN_POWER;
-                p = Range.clip(p, -TURRET_MAX_POWER, TURRET_MAX_POWER);
-            }
-            // safety: never push further past a limit
-            if (getDeg() >= TURRET_LIMIT_DEG && p > 0)  p = 0;
-            if (getDeg() <= -TURRET_LIMIT_DEG && p < 0) p = 0;
-            servo.setPower(p);
-            return err;
+            double t = Range.clip(wrap180(targetDeg), -TURRET_LIMIT_DEG, TURRET_LIMIT_DEG);
+            if (Math.abs(t - cmdDeg) > AIM_TOLERANCE_DEG) sinceMove.reset();   // a real move
+            cmdDeg = t;
+            lastTarget = t;
+            servo.setPosition(degToPos(t));
+            return (sinceMove.milliseconds() < TURRET_SETTLE_MS) ? 999 : 0;
         }
 
         void stop() {
-            servo.setPower(0);
+            // position servos hold their spot; nothing to do
         }
     }
 }
